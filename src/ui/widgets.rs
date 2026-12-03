@@ -204,6 +204,21 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Текстовое поле, значение которого меняется при каждом нажатии
+    /// (для мгновенного предпросмотра). Возвращает `true` при изменении.
+    /// Отложенное подтверждение по внешнему щелчку не применяется: значение
+    /// уже синхронизировано при вводе.
+    pub fn text_field_live(&mut self, id: u64, r: Rect, value: &mut String) -> bool {
+        let was_focused = self.st.focus == id;
+        let mut tmp = value.clone();
+        self.text_field(id, r, &mut tmp);
+        if was_focused && self.st.edit_buf != *value {
+            *value = self.st.edit_buf.clone();
+            return true;
+        }
+        false
+    }
+
     /// Числовое поле с поддержкой выражений и колесом мыши.
     pub fn number_field(&mut self, id: u64, r: Rect, v: &mut f32, unit: &str, step: f32, min: f32, max: f32) -> bool {
         let shown = fmt_num(*v);

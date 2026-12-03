@@ -38,6 +38,8 @@ pub enum FontChoice {
 enum Seg {
     Line(f32, f32, f32, f32),
     Quad(f32, f32, f32, f32, f32, f32),
+    /// Конец контура (для разбора на замкнутые ломаные).
+    End,
 }
 
 /// Растеризованный глиф.
@@ -355,6 +357,7 @@ impl Font {
                     let (a, b) = (apply(cur.0, cur.1), apply(sx, sy));
                     out.push(Seg::Line(a.0, a.1, b.0, b.1));
                 }
+                out.push(Seg::End);
             }
         } else {
             // Составной глиф.
@@ -435,6 +438,7 @@ impl Font {
                     upd(c, d);
                     upd(e, f);
                 }
+                Seg::End => {}
             }
         }
         let x0 = (minx * scale).floor() - 1.0;
@@ -450,9 +454,81 @@ impl Font {
             match *s {
                 Seg::Line(a, b, c, d) => cov.line(tx(a), ty(b), tx(c), ty(d)),
                 Seg::Quad(a, b, c, d, e, f) => cov.quad(tx(a), ty(b), tx(c), ty(d), tx(e), ty(f)),
+                Seg::End => {}
             }
         }
         GlyphBitmap { w, h, xoff: x0 as i32, yoff: y0 as i32, advance, alpha: cov.finish() }
+    }
+
+    /// Размер em в единицах шрифта.
+    pub fn units_per_em(&self) -> f32 {
+        self.units_per_em
+    }
+
+    /// Есть ли в шрифте символ.
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.cmap.contains_key(&(ch as u32))
+    }
+
+    /// Высота прописной «H» в единицах шрифта (верх габарита глифа).
+    pub fn cap_height_units(&self) -> f32 {
+        self.cmap
+            .get(&('H' as u32))
+            .and_then(|&g| self.glyph_range(g))
+            .map(|(start, _)| rd_i16(self.data, start + 8) as f32)
+            .filter(|&c| c > 0.0)
+            .unwrap_or(self.units_per_em * 0.7)
+    }
+
+    /// Контуры символа в единицах шрифта (y вверх, перо в начале координат):
+    /// замкнутые ломаные без повтора первой точки, и ширина символа.
+    /// Кривые разбиваются так, чтобы отклонение не превышало `tol`.
+    pub fn glyph_contours(&self, ch: char, tol: f32) -> (Vec<Vec<(f32, f32)>>, f32) {
+        let g = self.glyph_index(ch);
+        let advance = self.advance_units(g);
+        let mut segs = Vec::new();
+        self.outline(g, 0, &mut segs, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let tol = tol.max(1e-3);
+        let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
+        let mut cur: Vec<(f32, f32)> = Vec::new();
+        let push = |cur: &mut Vec<(f32, f32)>, p: (f32, f32)| {
+            if cur.last().map_or(true, |q| (q.0 - p.0).abs() + (q.1 - p.1).abs() > 1e-4) {
+                cur.push(p);
+            }
+        };
+        for s in segs {
+            match s {
+                Seg::Line(a, b, c, d) => {
+                    push(&mut cur, (a, b));
+                    push(&mut cur, (c, d));
+                }
+                Seg::Quad(a, b, c, d, e, f) => {
+                    push(&mut cur, (a, b));
+                    // Отклонение квадратичной кривой от хорды — |p0 − 2p1 + p2| / 4.
+                    let dev = ((a - 2.0 * c + e).powi(2) + (b - 2.0 * d + f).powi(2)).sqrt() * 0.25;
+                    let n = ((dev / tol).sqrt().ceil() as usize).clamp(1, 32);
+                    for k in 1..=n {
+                        let t = k as f32 / n as f32;
+                        let u = 1.0 - t;
+                        push(&mut cur, (u * u * a + 2.0 * u * t * c + t * t * e, u * u * b + 2.0 * u * t * d + t * t * f));
+                    }
+                }
+                Seg::End => {
+                    if cur.len() > 1 {
+                        let (f, l) = (cur[0], cur[cur.len() - 1]);
+                        if (f.0 - l.0).abs() + (f.1 - l.1).abs() <= 1e-4 {
+                            cur.pop();
+                        }
+                    }
+                    if cur.len() >= 3 {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+            }
+        }
+        (out, advance)
     }
 
     fn key(px: f32) -> u32 {

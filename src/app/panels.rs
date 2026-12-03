@@ -268,7 +268,9 @@ impl State {
                     t("СОЗДАТЬ", "CREATE"),
                     vec![
                         td(Icon::Sketch, t("Создать эскиз", "Create sketch"), t("Начать 2D-эскиз на плоскости", "Start a 2D sketch on a plane"), "", Action::NewSketch),
+                        td(Icon::TextSketch, t("Эскиз текста", "Text sketch"), t("Надпись на плоскости или грани — затем выдавить или вырезать углубление", "Text on a plane or face — then extrude it or cut it in"), "", Action::NewTextSketch),
                         en(td(Icon::Extrude, t("Выдавить", "Extrude"), t("Выдавить профиль эскиза в тело", "Extrude a sketch profile into a body"), "E", Action::Extrude), has_sketch),
+                        en(td(Icon::ExtrudeCut, t("Вырезать углубление", "Cut pocket"), t("Вырезать профиль эскиза (например, текст) вглубь тела", "Cut a sketch profile (e.g. text) into a body"), "", Action::ExtrudeCut), has_sketch && solids > 0),
                         en(td(Icon::Revolve, t("Вращение", "Revolve"), t("Тело вращения профиля вокруг оси эскиза или отрезка", "Revolve a profile around a sketch axis or line"), "", Action::Revolve), has_sketch),
                         en(td(Icon::Sweep, t("Сдвиг", "Sweep"), t("Протянуть профиль вдоль траектории из другого эскиза", "Sweep a profile along a path from another sketch"), "", Action::Sweep), sketches >= 2),
                         en(td(Icon::Loft, t("Лофт", "Loft"), t("Плавный переход между сечениями из разных эскизов", "Smooth transition between sections from different sketches"), "", Action::Loft), sketches >= 2),
@@ -343,6 +345,7 @@ impl State {
                                 mk_active(td(Icon::Ellipse, t("Эллипс", "Ellipse"), t("Эллипс: центр, конец большой оси, ширина", "Ellipse: center, major axis end, width"), "", Action::SetTool(Tool::Ellipse)), tool == Tool::Ellipse),
                                 mk_active(td(Icon::Slot, t("Паз", "Slot"), t("Паз: центры концов и ширина", "Slot: end centers and width"), "", Action::SetTool(Tool::Slot)), tool == Tool::Slot),
                                 mk_active(td(Icon::Spline, t("Сплайн", "Spline"), t("Гладкая кривая через точки; Enter / ПКМ — завершить, щелчок в начало — замкнуть", "Smooth curve through points; Enter / RMB to finish, click start to close"), "S", Action::SetTool(Tool::Spline)), tool == Tool::Spline),
+                                mk_active(td(Icon::Text, t("Текст", "Text"), t("Надпись: щелчок — поставить, щелчок по надписи — изменить (текст, шрифт, высота — на панели)", "Text: click to place, click a text to edit (text, font, height in the panel)"), "T", Action::SetTool(Tool::Text)), tool == Tool::Text),
                             ],
                             vec![],
                         ),
@@ -360,6 +363,8 @@ impl State {
                             t("ЗАВЕРШИТЬ", "FINISH"),
                             vec![
                                 td(Icon::Finish, t("Завершить эскиз", "Finish sketch"), t("Сохранить эскиз и выйти", "Save the sketch and exit"), "Enter", Action::FinishSketch),
+                                td(Icon::Extrude, t("Выдавить", "Extrude"), t("Завершить эскиз и выдавить (рельеф)", "Finish and extrude (raised)"), "", Action::Extrude),
+                                en(td(Icon::ExtrudeCut, t("Вырезать углубление", "Cut pocket"), t("Завершить эскиз и вырезать углубление в теле под ним", "Finish and cut a pocket into the body under it"), "", Action::ExtrudeCut), solids > 0),
                                 td(Icon::Close, t("Отменить эскиз", "Cancel sketch"), t("Выйти без сохранения", "Exit without saving"), "", Action::CancelSketch),
                             ],
                             vec![],
@@ -370,7 +375,9 @@ impl State {
                         t("ЭСКИЗ", "SKETCH"),
                         vec![
                             td(Icon::Sketch, t("Создать эскиз", "Create sketch"), t("Выбрать плоскость и начать эскиз", "Pick a plane and start sketching"), "", Action::NewSketch),
+                            td(Icon::TextSketch, t("Эскиз текста", "Text sketch"), t("Выбрать плоскость или грань и ввести текст; затем «Выдавить» — рельеф или вырез", "Pick a plane or face and type text; then Extrude — raised or cut"), "", Action::NewTextSketch),
                             en(td(Icon::Extrude, t("Выдавить", "Extrude"), t("Выдавить профиль эскиза", "Extrude a sketch profile"), "E", Action::Extrude), has_sketch),
+                            en(td(Icon::ExtrudeCut, t("Вырезать углубление", "Cut pocket"), t("Вырезать профиль эскиза (например, текст) вглубь тела под ним", "Cut a sketch profile (e.g. text) into the body under it"), "", Action::ExtrudeCut), has_sketch && solids > 0),
                             en(td(Icon::Revolve, t("Вращение", "Revolve"), t("Тело вращения профиля", "Revolve a profile"), "", Action::Revolve), has_sketch),
                             en(td(Icon::Sweep, t("Сдвиг", "Sweep"), t("Протянуть профиль вдоль траектории", "Sweep a profile along a path"), "", Action::Sweep), sketches >= 2),
                             en(td(Icon::Loft, t("Лофт", "Loft"), t("Переход между сечениями", "Transition between sections"), "", Action::Loft), sketches >= 2),
@@ -791,7 +798,7 @@ impl State {
         let row = 28.0 * s;
         let mut h = 44.0 * s;
         if is_sketch {
-            h += row * 5.0;
+            h += row * 6.0;
         } else {
             h += row * 4.0 + 10.0 * s; // трансформация
             if let Some(p) = &body.primitive {
@@ -843,6 +850,11 @@ impl State {
             }
             if ui.button(id_of("prop_extrude"), Rect::new(x0 + bw + 8.0 * s, y, bw, 26.0 * s), t("Выдавить", "Extrude"), true) {
                 self.run_action(Action::Extrude);
+            }
+            y += row;
+            let can_cut = self.scene.bodies.iter().any(|b| b.sketch.is_none() && !b.mesh.is_empty());
+            if ui.button_ex(id_of("prop_cut"), Rect::new(x0, y, w0, 26.0 * s), t("Вырезать углубление", "Cut pocket"), false, can_cut) {
+                self.run_action(Action::ExtrudeCut);
             }
             ui.fb.clip = old_clip;
             return;
@@ -946,7 +958,9 @@ impl State {
         }
         let s = ui.s;
         let area = self.layout.right;
-        let r = Rect::new(area.x, area.y, area.w, 316.0 * s);
+        let text_tool = self.tool == Tool::Text;
+        let extra = if text_tool { 256.0 } else { 0.0 };
+        let r = Rect::new(area.x, area.y, area.w, (316.0 + extra) * s);
         ui.panel(r, 6.0);
         let hr = Rect::new(r.x, r.y, r.w, 34.0 * s);
         ui.fb.fill_rounded(Rect::new(hr.x + 1.0, hr.y + 1.0, hr.w - 2.0, hr.h), 6.0 * s, theme::SKETCH_SOFT());
@@ -965,6 +979,7 @@ impl State {
             (Tool::Ellipse, Icon::Ellipse, t("Эллипс", "Ellipse")),
             (Tool::Slot, Icon::Slot, t("Паз", "Slot")),
             (Tool::Spline, Icon::Spline, t("Сплайн (S)", "Spline (S)")),
+            (Tool::Text, Icon::Text, t("Текст (T)", "Text (T)")),
             (Tool::SketchFillet, Icon::SketchFillet, t("Скругление", "Fillet")),
             (Tool::SketchOffset, Icon::SketchOffset, t("Смещение", "Offset")),
             (Tool::Select, Icon::Select, t("Навигация (V)", "Navigate (V)")),
@@ -991,10 +1006,14 @@ impl State {
             Tool::Spline => t("Точки кривой; Enter / ПКМ — готово, щелчок в начало — замкнуть", "Curve points; Enter / RMB to finish, click start to close"),
             Tool::SketchFillet => t("Щёлкните по углу между двумя отрезками", "Click a corner between two lines"),
             Tool::SketchOffset => t("Щёлкните по линии; минус — внутрь", "Click a curve; negative — inward"),
+            Tool::Text => t("Щелчок — поставить надпись, по надписи — изменить", "Click to place text, click a text to edit"),
             _ => t("Навигация без рисования", "Navigate without drawing"),
         };
         ui.text_in(Rect::new(x0, y, w0, 18.0 * s), hint, 11.0, theme::TEXT_DIM(), 0);
         y += 22.0 * s;
+        if text_tool {
+            y = self.draw_text_params(ui, x0, y, w0) - 32.0 * s;
+        }
         let param: Option<(&str, &mut f32, &str, f32, f32, f32)> = match self.tool {
             Tool::Polygon => Some((t("Сторон", "Sides"), &mut self.sketch_params.polygon_sides, "", 1.0, 3.0, 64.0)),
             Tool::SketchFillet => Some((t("Радиус", "Radius"), &mut self.sketch_params.fillet_radius, t("мм", "mm"), 0.5, 0.01, 1e4)),
@@ -1030,6 +1049,75 @@ impl State {
         if ui.button(id_of("sk_finish"), Rect::new(x0, y, w0, 30.0 * s), t("✓ Завершить эскиз", "✓ Finish sketch"), true) {
             self.run_action(Action::FinishSketch);
         }
+    }
+
+    /// Параметры надписи на панели эскиза. Правки применяются к выбранной
+    /// надписи сразу. Возвращает y под блоком.
+    fn draw_text_params(&mut self, ui: &mut Ui, x0: f32, mut y: f32, w0: f32) -> f32 {
+        let s = ui.s;
+        let row = 32.0 * s;
+        let lw = 92.0;
+        let field_id = id_of("sk_text");
+        // Выбрана другая надпись — поле ввода теряет фокус без применения.
+        if std::mem::take(&mut self.text_reload) && ui.st.focus == field_id {
+            ui.st.focus = 0;
+            ui.st.committed = None;
+        }
+        let before = self.text_params.clone();
+        let tp = &mut self.text_params;
+        let fr = ui.labeled(Rect::new(x0, y, w0, 26.0 * s), t("Текст", "Text"), lw);
+        ui.text_field_live(field_id, fr, &mut tp.text);
+        y += row;
+        let fr = ui.labeled(Rect::new(x0, y, w0, 26.0 * s), t("Шрифт", "Font"), lw);
+        let names: Vec<String> = crate::sketchtext::TEXT_FONTS.iter().map(|f| t(f.name_ru, f.name_en).to_string()).collect();
+        ui.combo(id_of("sk_text_font"), fr, &names, &mut tp.font);
+        y += row;
+        let fr = ui.labeled(Rect::new(x0, y, w0, 26.0 * s), t("Высота", "Height"), lw);
+        ui.number_field(id_of("sk_text_h"), fr, &mut tp.height, t("мм", "mm"), 1.0, 0.1, 1e4);
+        y += row;
+        let fr = ui.labeled(Rect::new(x0, y, w0, 26.0 * s), t("Поворот", "Rotation"), lw);
+        ui.number_field(id_of("sk_text_ang"), fr, &mut tp.angle, "°", 15.0, -360.0, 360.0);
+        y += row;
+        let fr = ui.labeled(Rect::new(x0, y, w0, 26.0 * s), t("Привязка", "Anchor"), lw);
+        ui.segmented(id_of("sk_text_align"), fr, &[t("Слева", "Left"), t("Центр", "Center"), t("Справа", "Right")], &mut tp.align);
+        y += row;
+        let fr = ui.labeled(Rect::new(x0, y, w0, 26.0 * s), t("Интервал", "Spacing"), lw);
+        ui.number_field(id_of("sk_text_sp"), fr, &mut tp.spacing, "%", 5.0, -50.0, 300.0);
+        y += row;
+        ui.checkbox(id_of("sk_text_it"), Rect::new(x0, y, w0, 22.0 * s), t("Наклонный (курсив)", "Slanted (italic)"), &mut tp.italic);
+        y += row;
+        let sel = self.sketch.as_ref().and_then(|ss| ss.text_sel);
+        let bw = (w0 - 8.0 * s) * 0.5;
+        if let Some(i) = sel {
+            if ui.button(id_of("sk_text_new"), Rect::new(x0, y, bw, 26.0 * s), t("Новая надпись", "New text"), false) {
+                if let Some(ss) = &mut self.sketch {
+                    ss.text_sel = None;
+                }
+                self.invalidate_view();
+            }
+            if ui.button(id_of("sk_text_del"), Rect::new(x0 + bw + 8.0 * s, y, bw, 26.0 * s), t("Удалить надпись", "Delete text"), false) {
+                self.run_action(Action::SketchDeleteText);
+            }
+            // Применение правок к выбранной надписи.
+            if self.text_params != before {
+                let tp = self.text_params.clone();
+                if let Some(ss) = &mut self.sketch {
+                    if let Some(e) = ss.sketch.entities.get_mut(i) {
+                        if let crate::sketch::SketchEntity::Text { pos, .. } = e {
+                            let p = crate::math::Vec2::new(pos.x, pos.y);
+                            *e = tp.entity(p);
+                        }
+                    }
+                }
+                self.invalidate_view();
+            }
+        } else {
+            ui.text_in(Rect::new(x0, y, w0, 26.0 * s), t("Щёлкните в виде, чтобы поставить", "Click in the view to place it"), 11.0, theme::TEXT_DIM(), 0);
+            if self.text_params != before {
+                self.invalidate_view();
+            }
+        }
+        y + row
     }
 
     // -----------------------------------------------------------------------
@@ -1301,6 +1389,7 @@ impl State {
                     MenuItem::new(None, t("Вид сверху", "Top view"), "7", Action::SetView(ViewDir::Top)),
                     MenuItem::sep(),
                     MenuItem::new(Some(Icon::Sketch), t("Создать эскиз", "Create sketch"), "", Action::NewSketch),
+                    MenuItem::new(Some(Icon::TextSketch), t("Эскиз текста", "Text sketch"), "", Action::NewTextSketch),
                     MenuItem::new(Some(Icon::Box), t("Параллелепипед", "Box"), "", Action::CreatePrimitive(PrimKind::Box)),
                     MenuItem::new(Some(Icon::Import), t("Вставить модель…", "Insert mesh…"), "Ctrl+I", Action::Import),
                 ];
@@ -1316,6 +1405,7 @@ impl State {
         if is_sketch {
             items.push(MenuItem::new(Some(Icon::Sketch), t("Редактировать эскиз", "Edit sketch"), "", Action::EditSketch));
             items.push(MenuItem::new(Some(Icon::Extrude), t("Выдавить", "Extrude"), "E", Action::Extrude));
+            items.push(MenuItem::new(Some(Icon::ExtrudeCut), t("Вырезать углубление", "Cut pocket"), "", Action::ExtrudeCut));
             items.push(MenuItem::sep());
         } else {
             items.push(MenuItem::new(Some(Icon::Move), t("Переместить", "Move"), "M", Action::SetTool(Tool::Move)));

@@ -213,13 +213,15 @@ pub enum Tool {
     SketchOffset,
     /// Ручная правка сетки: грани, рёбра, вершины.
     EditMesh,
+    /// Текст в эскизе: щелчок ставит надпись, щелчок по надписи — правка.
+    Text,
 }
 
 impl Tool {
     pub fn is_sketch(&self) -> bool {
         matches!(
             self,
-            Tool::Line | Tool::Rectangle | Tool::Circle | Tool::Arc | Tool::Polygon | Tool::Ellipse | Tool::Slot | Tool::Spline | Tool::SketchFillet | Tool::SketchOffset
+            Tool::Line | Tool::Rectangle | Tool::Circle | Tool::Arc | Tool::Polygon | Tool::Ellipse | Tool::Slot | Tool::Spline | Tool::SketchFillet | Tool::SketchOffset | Tool::Text
         )
     }
 }
@@ -249,6 +251,54 @@ pub struct SketchParams {
 impl Default for SketchParams {
     fn default() -> Self {
         Self { polygon_sides: 6.0, fillet_radius: 2.0, offset: 2.0 }
+    }
+}
+
+/// Параметры инструмента «Текст» (панель эскиза).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextParams {
+    pub text: String,
+    /// Индекс шрифта в [`crate::sketchtext::TEXT_FONTS`].
+    pub font: usize,
+    /// Высота прописной буквы, мм.
+    pub height: f32,
+    /// Поворот, градусы.
+    pub angle: f32,
+    /// 0 — слева, 1 — по центру, 2 — справа.
+    pub align: usize,
+    pub italic: bool,
+    /// Дополнительный интервал между буквами, % высоты.
+    pub spacing: f32,
+}
+
+impl Default for TextParams {
+    fn default() -> Self {
+        Self { text: "AlphaCad".into(), font: 0, height: 10.0, angle: 0.0, align: 0, italic: false, spacing: 0.0 }
+    }
+}
+
+impl TextParams {
+    /// Элемент эскиза с этими параметрами в точке `pos`.
+    pub fn entity(&self, pos: Vec2) -> crate::sketch::SketchEntity {
+        crate::sketch::SketchEntity::Text {
+            pos: Vec3::new(pos.x, pos.y, 0.0),
+            text: self.text.clone(),
+            font: self.font.min(crate::sketchtext::TEXT_FONTS.len() - 1) as u8,
+            height: self.height.max(0.01),
+            angle: self.angle,
+            align: self.align.min(2) as u8,
+            italic: self.italic,
+            spacing: self.spacing * 0.01,
+        }
+    }
+
+    /// Параметры из существующей надписи.
+    pub fn from_entity(e: &crate::sketch::SketchEntity) -> Option<Self> {
+        if let crate::sketch::SketchEntity::Text { text, font, height, angle, align, italic, spacing, .. } = e {
+            Some(Self { text: text.clone(), font: *font as usize, height: *height, angle: *angle, align: *align as usize, italic: *italic, spacing: (*spacing * 100.0 * 1000.0).round() / 1000.0 })
+        } else {
+            None
+        }
     }
 }
 
@@ -299,6 +349,8 @@ pub struct SketchSession {
     /// Привязка к модели: точка на модели (до проекции на плоскость) и её тип.
     pub hover_model: Option<(Vec3, snap::SnapKind)>,
     pub prev_camera: Camera,
+    /// Выбранная надпись (индекс элемента `Text`), которую правит панель.
+    pub text_sel: Option<usize>,
 }
 
 /// Состояние инструмента измерения.
@@ -414,6 +466,11 @@ pub struct State {
     pub mouse_cache: (f32, f32),
     /// Параметры инструментов эскиза.
     pub sketch_params: SketchParams,
+    pub text_params: TextParams,
+    /// Следующий эскиз открыть сразу с инструментом «Текст» («Эскиз текста»).
+    pub text_sketch_pending: bool,
+    /// Параметры надписи загружены из выбранной (сбросить фокус поля ввода).
+    pub text_reload: bool,
     preview_cache: Option<(u64, Arc<DisplayMesh>, Mat4)>,
     /// Ошибка построения предпросмотра (ключ предпросмотра, текст).
     pub preview_error: std::cell::RefCell<Option<(u64, String)>>,
@@ -497,6 +554,9 @@ impl App {
             frame_no: 0,
             mouse_cache: (0.0, 0.0),
             sketch_params: SketchParams::default(),
+            text_params: TextParams::default(),
+            text_sketch_pending: false,
+            text_reload: false,
             preview_cache: None,
             preview_error: std::cell::RefCell::new(None),
             fill_cache: HashMap::new(),
@@ -824,6 +884,8 @@ impl State {
         } else if ui.key(crate::ui::Key::Delete) || (cfg!(target_os = "macos") && ui.key(crate::ui::Key::Backspace)) {
             if self.sketch.is_none() {
                 act = Some(Action::Delete);
+            } else if self.tool == Tool::Text && self.sketch.as_ref().is_some_and(|s| s.text_sel.is_some()) {
+                act = Some(Action::SketchDeleteText);
             }
         } else if ui.key(crate::ui::Key::Escape) {
             act = Some(Action::Escape);
@@ -867,6 +929,8 @@ impl State {
                     act = Some(Action::SetTool(Tool::Polygon));
                 } else if ui.plain_key('s') {
                     act = Some(Action::SetTool(Tool::Spline));
+                } else if ui.plain_key('t') {
+                    act = Some(Action::SetTool(Tool::Text));
                 }
             } else if ui.plain_key('r') {
                 act = Some(Action::SetTool(Tool::Rotate));
@@ -943,6 +1007,9 @@ impl State {
         self.dialog = None;
         self.tool = Tool::Select;
         self.measure = MeasureState::default();
+        self.medit = Default::default();
+        self.snap_hover = None;
+        self.text_sketch_pending = false;
         self.cache.clear();
         self.cam = Camera::default();
         self.invalidate_view();

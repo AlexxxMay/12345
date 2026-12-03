@@ -152,6 +152,11 @@ pub enum SketchEntity {
     Slot { a: Vec3, b: Vec3, radius: f32 },
     /// Сплайн через точки (центростремительный Catmull-Rom).
     Spline { points: Vec<Vec3>, closed: bool },
+    /// Текст: точка привязки `pos` на базовой линии, высота прописной
+    /// буквы `height` (мм), поворот `angle` (градусы), шрифт — индекс в
+    /// [`crate::sketchtext::TEXT_FONTS`], выравнивание 0/1/2 — слева / по
+    /// центру / справа, `spacing` — доп. интервал между буквами (доли высоты).
+    Text { pos: Vec3, text: String, font: u8, height: f32, angle: f32, align: u8, italic: bool, spacing: f32 },
 }
 
 fn v2(p: Vec3) -> Vec2 {
@@ -293,6 +298,36 @@ impl SketchEntity {
                 let p: Vec<Vec2> = points.iter().map(|q| v2(*q)).collect();
                 (spline_points(&p, *closed, 12), *closed)
             }
+            // У текста одна полилиния — его рамка; сами буквы — в `contours()`.
+            SketchEntity::Text { .. } => {
+                let (pl, lay) = self.text_layout().unwrap();
+                (pl.frame(&lay).to_vec(), true)
+            }
+        }
+    }
+
+    /// Раскладка текста и его размещение (только для `Text`).
+    pub fn text_layout(&self) -> Option<(crate::sketchtext::Placement, std::sync::Arc<crate::sketchtext::TextLayout>)> {
+        if let SketchEntity::Text { pos, text, font, height, angle, align, italic, spacing } = self {
+            let pl = crate::sketchtext::Placement { pos: v2(*pos), height: *height, angle: *angle, align: *align, italic: *italic };
+            Some((pl, crate::sketchtext::layout(text, *font as usize, *spacing)))
+        } else {
+            None
+        }
+    }
+
+    /// Все полилинии элемента: у текста — замкнутые контуры букв, у
+    /// остальных — одна полилиния из [`SketchEntity::polyline`].
+    pub fn contours(&self) -> Vec<(Vec<Vec2>, bool)> {
+        match self {
+            SketchEntity::Text { .. } => {
+                let (pl, lay) = self.text_layout().unwrap();
+                if pl.height <= 0.0 {
+                    return Vec::new();
+                }
+                lay.contours.iter().map(|c| (c.iter().map(|p| pl.apply(&lay, *p)).collect(), true)).collect()
+            }
+            _ => vec![self.polyline()],
         }
     }
 
@@ -308,6 +343,11 @@ impl SketchEntity {
             }
             SketchEntity::Slot { a, b, .. } => vec![v2(*a), v2(*b)],
             SketchEntity::Spline { points, .. } => points.iter().map(|q| v2(*q)).collect(),
+            SketchEntity::Text { pos, .. } => {
+                let mut v = vec![v2(*pos)];
+                v.extend(self.polyline().0);
+                v
+            }
         }
     }
 }
@@ -358,8 +398,7 @@ impl Sketch {
     pub fn chains(&self) -> Vec<(Vec<Vec2>, bool)> {
         let mut segments: Vec<(Vec2, Vec2)> = Vec::new();
         let mut out: Vec<(Vec<Vec2>, bool)> = Vec::new();
-        for e in &self.entities {
-            let (pts, closed) = e.polyline();
+        for (pts, closed) in self.entities.iter().flat_map(|e| e.contours()) {
             if closed {
                 if pts.len() >= 3 {
                     out.push((pts, true));
@@ -655,6 +694,9 @@ impl SketchEntity {
                 }
                 Some(SketchEntity::Spline { points: o.into_iter().map(v3).collect(), closed })
             }
+            // Эквидистанта текста — тот же текст чуть крупнее не имеет смысла;
+            // смещение для текста не поддерживается.
+            SketchEntity::Text { .. } => None,
         }
     }
 }
@@ -666,6 +708,10 @@ impl Sketch {
         for (i, e) in self.entities.iter().enumerate() {
             let (pts, closed) = e.polyline();
             let mut d = f32::MAX;
+            // Текст выбирается щелчком в любом месте его рамки.
+            if matches!(e, SketchEntity::Text { .. }) && point_in_polygon(p, &pts) {
+                d = 0.0;
+            }
             for w in pts.windows(2) {
                 d = d.min(dist_to_segment(p, w[0], w[1]));
             }
@@ -687,6 +733,9 @@ impl Sketch {
         };
         if d.abs() < 1e-9 {
             return Err("расстояние должно быть ненулевым".into());
+        }
+        if matches!(self.entities[i], SketchEntity::Text { .. }) {
+            return Err("смещение текста не поддерживается".into());
         }
         if let SketchEntity::Line { .. } = self.entities[i] {
             // Цепочка отрезков, содержащая выбранный.
@@ -804,6 +853,65 @@ pub fn signed_area(poly: &[Vec2]) -> f32 {
 }
 
 
+
+/// Пересекаются ли отрезки ab и cd во внутренних точках (касание концами не
+/// считается).
+fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o = |p: Vec2, q: Vec2, r: Vec2| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    let scale = (b - a).len().max((d - c).len()).max(1e-9);
+    let eps = 1e-7 * scale * scale;
+    let (d1, d2, d3, d4) = (o(a, b, c), o(a, b, d), o(c, d, a), o(c, d, b));
+    if ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps)) {
+        return true;
+    }
+    // Коллинеарное наложение тоже запрещаем.
+    let on = |p: Vec2, q: Vec2, r: Vec2| o(p, q, r).abs() <= eps && (r - p).dot(r - q) < -eps;
+    on(a, b, c) || on(a, b, d) || on(c, d, a) || on(c, d, b)
+}
+
+/// Лежит ли направление p→m внутри угла многоугольника (обход против
+/// часовой стрелки) при вершине p с соседями prev и next.
+fn in_cone(prev: Vec2, p: Vec2, next: Vec2, m: Vec2) -> bool {
+    let convex = sign(prev, p, next) >= 0.0;
+    let left = |a: Vec2, b: Vec2, c: Vec2| sign(a, b, c) > 0.0;
+    if convex {
+        left(p, next, m) && left(prev, p, m)
+    } else {
+        !(left(p, prev, m) && left(next, p, m)) || (m - p).len() < 1e-12
+    }
+}
+
+/// Поиск моста между отверстием `h` и многоугольником `poly`.
+fn find_bridge(poly: &[Vec2], h: &[Vec2], others: &[&Vec<Vec2>]) -> Option<(usize, usize)> {
+    let mut pairs: Vec<(f32, usize, usize)> = Vec::with_capacity(h.len() * poly.len());
+    for (i, hp) in h.iter().enumerate() {
+        for (j, op) in poly.iter().enumerate() {
+            pairs.push((hp.distance(*op), i, j));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let n = poly.len();
+    let blocked_by = |a: Vec2, b: Vec2, c: &[Vec2]| (0..c.len()).any(|k| segments_cross(a, b, c[k], c[(k + 1) % c.len()]));
+    for &(_, hi, oi) in &pairs {
+        let (m, p) = (h[hi], poly[oi]);
+        if !in_cone(poly[(oi + n - 1) % n], p, poly[(oi + 1) % n], m) {
+            continue;
+        }
+        // Направление моста должно уходить и внутрь отверстия (наружу от его
+        // материала): у отверстия обход по часовой стрелке.
+        let hn = h.len();
+        if !in_cone(h[(hi + hn - 1) % hn], m, h[(hi + 1) % hn], p) {
+            continue;
+        }
+        if blocked_by(m, p, poly) || blocked_by(m, p, h) || others.iter().any(|o| blocked_by(m, p, o)) {
+            continue;
+        }
+        return Some((hi, oi));
+    }
+    // Запасной вариант — просто ближайшая пара (как раньше).
+    pairs.first().map(|&(_, hi, oi)| (hi, oi))
+}
+
 /// Триангуляция профиля с отверстиями (мосты + ear clipping).
 fn triangulate_profile(outer: &[Vec2], holes: &[&Vec<Vec2>]) -> Option<Triangulation> {
     if outer.len() < 3 {
@@ -821,17 +929,11 @@ fn triangulate_profile(outer: &[Vec2], holes: &[&Vec<Vec2>]) -> Option<Triangula
         if signed_area(&h) > 0.0 {
             h.reverse();
         }
-        // Ближайшая пара.
-        let mut best: Option<(usize, usize, f32)> = None;
-        for (i, hp) in h.iter().enumerate() {
-            for (j, op) in poly.iter().enumerate() {
-                let d = hp.distance(*op);
-                if best.map_or(true, |(_, _, bd)| d < bd) {
-                    best = Some((i, j, d));
-                }
-            }
-        }
-        let (hi, oi, _) = best?;
+        // Мост: кратчайший отрезок «вершина отверстия — вершина контура»,
+        // не пересекающий ни контур, ни остальные отверстия и выходящий
+        // внутрь угла при вершине контура.
+        let others: Vec<&Vec<Vec2>> = holes.iter().copied().filter(|o| !std::ptr::eq(*o, *hole)).collect();
+        let (hi, oi) = find_bridge(&poly, &h, &others)?;
         // Мост: outer[..=oi], hole[hi..], outer[oi], outer[oi+1..]
         let mut insert: Vec<Vec2> = Vec::new();
         for k in 0..h.len() {
@@ -949,6 +1051,78 @@ mod tests {
             max: Vec3::new(10.0, 10.0, 0.0),
         });
         sk
+    }
+
+    fn text_sketch(text: &str, font: u8, height: f32) -> Sketch {
+        let mut sk = Sketch::new(SketchPlane::Xy);
+        sk.entities.push(SketchEntity::Text { pos: Vec3::new(0.0, 0.0, 0.0), text: text.into(), font, height, angle: 0.0, align: 1, italic: false, spacing: 0.0 });
+        sk
+    }
+
+    #[test]
+    fn text_letter_o_has_hole() {
+        for font in 0..crate::sketchtext::TEXT_FONTS.len() as u8 {
+            let sk = text_sketch("О", font, 10.0);
+            let regions = sk.regions();
+            assert_eq!(regions.len(), 1, "шрифт {font}");
+            assert_eq!(regions[0].holes.len(), 1, "шрифт {font}");
+            // «В» — два окна, «8» — тоже (у рукописного шрифта штрихи бывают незамкнуты).
+            if crate::sketchtext::TEXT_FONTS[font as usize].id == "hand" {
+                continue;
+            }
+            let sk = text_sketch("В8", font, 10.0);
+            let holes: usize = sk.regions().iter().map(|r| r.holes.len()).sum();
+            assert_eq!(holes, 4, "шрифт {font}");
+        }
+    }
+
+    #[test]
+    fn text_extrudes_watertight() {
+        for font in 0..crate::sketchtext::TEXT_FONTS.len() as u8 {
+            let sk = text_sketch("Привет, AlphaCad №1!", font, 10.0);
+            let m = sk.extrude(2.0).expect("пустой меш");
+            assert!(m.is_closed(), "шрифт {font}: меш не замкнут");
+            let area: f32 = sk.regions().iter().map(|r| signed_area(&r.outer).abs() - r.holes.iter().map(|h| signed_area(h).abs()).sum::<f32>()).sum();
+            assert!((m.volume().abs() - area * 2.0).abs() < area * 2.0 * 0.01, "шрифт {font}: объём {} ≠ {}", m.volume(), area * 2.0);
+            // Отрицательная глубина тоже даёт правильный объём.
+            let m = sk.extrude(-2.0).unwrap();
+            assert!(m.volume() > 0.0 && m.is_closed());
+        }
+    }
+
+    #[test]
+    fn text_frame_and_selection() {
+        let mut sk = text_sketch("ABC", 0, 10.0);
+        if let SketchEntity::Text { angle, .. } = &mut sk.entities[0] {
+            *angle = 90.0;
+        }
+        let (fr, closed) = sk.entities[0].polyline();
+        assert!(closed && fr.len() == 4);
+        // Повёрнут на 90°: рамка вытянута по Y, выравнивание по центру — точка в середине.
+        let (ymin, ymax) = fr.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.y), a.1.max(p.y)));
+        assert!(ymax - ymin > 15.0 && (ymax + ymin).abs() < 1e-3, "{fr:?}");
+        // Щелчок внутри рамки выбирает надпись.
+        assert_eq!(sk.nearest_entity(Vec2::new(-5.0, 1.0), 0.1), Some(0));
+        assert!(sk.offset_at(Vec2::new(-5.0, 1.0), 0.1, 1.0).is_err());
+    }
+
+    #[test]
+    fn text_cut_into_box() {
+        let sk = {
+            let mut s = text_sketch("AБ", 7, 8.0);
+            s.plane = SketchPlane::offset(SketchPlane::Xy, 10.0);
+            s
+        };
+        let mut bx = crate::mesh::primitive_box(30.0, 20.0, 10.0);
+        let bb = bx.aabb();
+        bx.translate(Vec3::new(-(bb.min.x + bb.max.x) * 0.5, -(bb.min.y + bb.max.y) * 0.5, -bb.min.z));
+        let tool = sk.extrude(-1.5).unwrap();
+        let before = bx.volume();
+        let cut = crate::csg::boolean(&bx, &tool, crate::csg::BoolOp::Subtract).unwrap();
+        let removed = before - cut.volume();
+        let want = tool.volume();
+        assert!((removed - want).abs() < want * 0.02, "вырезано {removed}, ожидалось {want}");
+        assert!(cut.is_closed());
     }
 
     #[test]

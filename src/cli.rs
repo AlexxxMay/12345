@@ -223,6 +223,15 @@ pub fn snapshot(output: &Path, files: Vec<PathBuf>, size: (usize, usize), lang: 
             "help" => app.st.run_action(Action::Help),
             "settings" => app.st.run_action(Action::Settings),
             "sketch" => app.st.run_action(Action::NewSketch),
+            "textsketch" => app.st.run_action(Action::NewTextSketch),
+            // Параметры надписи: text:Строка (символ «_» — пробел), font:N,
+            // textheight:H, textangle:A, textalign:0|1|2, italic.
+            "text" => app.st.text_params.text = parts[1..].join(":").replace('_', " "),
+            "font" => app.st.text_params.font = (num(1) as usize).min(crate::sketchtext::TEXT_FONTS.len() - 1),
+            "textheight" => app.st.text_params.height = num(1).max(0.1),
+            "textangle" => app.st.text_params.angle = num(1),
+            "textalign" => app.st.text_params.align = (num(1) as usize).min(2),
+            "italic" => app.st.text_params.italic = !app.st.text_params.italic,
             "extrude" => app.st.run_action(Action::Extrude),
             "info" => app.st.run_action(Action::ShowInfo),
             "iso" => app.st.run_action(Action::ViewHome),
@@ -267,6 +276,8 @@ pub fn snapshot(output: &Path, files: Vec<PathBuf>, size: (usize, usize), lang: 
                     "smooth" => Action::Smooth,
                     "coil" => Action::Coil,
                     "finish" => Action::FinishSketch,
+                    "cut" => Action::ExtrudeCut,
+                    "deltext" => Action::SketchDeleteText,
                     "newtab" => Action::NewTab,
                     "closetab" => Action::CloseTab(app.st.active_tab),
                     "select-last" => {
@@ -291,6 +302,7 @@ pub fn snapshot(output: &Path, files: Vec<PathBuf>, size: (usize, usize), lang: 
                     "spline" => Tool::Spline,
                     "fillet" => Tool::SketchFillet,
                     "offset" => Tool::SketchOffset,
+                    "text" => Tool::Text,
                     "editmesh" => Tool::EditMesh,
                     "select" => Tool::Select,
                     "move" => Tool::Move,
@@ -357,6 +369,15 @@ fn demo_scene(app: &mut App, kind: &str) -> Result<(), String> {
         app.st.scene.add_body(b)
     };
     match kind {
+        // Все шрифты надписей: по строке на шрифт.
+        "fonts" => {
+            let mut sk = Sketch::new(SketchPlane::Xy);
+            for (i, f) in crate::sketchtext::TEXT_FONTS.iter().enumerate() {
+                let label = format!("{} — АБВ abc 123", if crate::app::lang_en() { f.name_en } else { f.name_ru });
+                sk.entities.push(SketchEntity::Text { pos: v(-60.0, 52.0 - i as f32 * 15.0), text: label, font: i as u8, height: 8.0, angle: 0.0, align: 0, italic: false, spacing: 0.0 });
+            }
+            add("Шрифты", sk);
+        }
         // Профиль бокала на XZ и ось — отрезок по оси Z.
         "revolve" => {
             let mut sk = Sketch::new(SketchPlane::Xz);

@@ -420,6 +420,17 @@ fn sketch_json(sk: &Sketch) -> Json {
                 ("points".into(), Json::Arr(points.iter().map(|p| vec3_json(*p)).collect())),
                 ("closed".into(), Json::Bool(*closed)),
             ]),
+            SketchEntity::Text { pos, text, font, height, angle, align, italic, spacing } => Json::Obj(vec![
+                ("kind".into(), Json::Str("text".into())),
+                ("pos".into(), vec3_json(*pos)),
+                ("text".into(), Json::Str(text.clone())),
+                ("font".into(), Json::Str(crate::sketchtext::font_id(*font as usize).into())),
+                ("height".into(), Json::Num(*height as f64)),
+                ("angle".into(), Json::Num(*angle as f64)),
+                ("align".into(), Json::Num(*align as f64)),
+                ("italic".into(), Json::Bool(*italic)),
+                ("spacing".into(), Json::Num(*spacing as f64)),
+            ]),
         })
         .collect();
     let mut fields: Vec<(String, Json)> = vec![
@@ -600,6 +611,16 @@ fn json_sketch(v: &Json) -> Option<Sketch> {
                     points: e.get("points").and_then(|x| x.as_arr()).map(|a| a.iter().map(json_vec3).collect()).unwrap_or_default(),
                     closed: matches!(e.get("closed"), Some(Json::Bool(true))),
                 }),
+                "text" => sk.entities.push(SketchEntity::Text {
+                    pos: json_vec3(e.get("pos")?),
+                    text: e.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    font: crate::sketchtext::font_index(e.get("font").and_then(|x| x.as_str()).unwrap_or("")) as u8,
+                    height: num("height").max(0.01),
+                    angle: num("angle"),
+                    align: num("align").clamp(0.0, 2.0) as u8,
+                    italic: matches!(e.get("italic"), Some(Json::Bool(true))),
+                    spacing: num("spacing"),
+                }),
                 _ => {}
             }
         }
@@ -690,11 +711,13 @@ mod tests {
         sk.entities.push(SketchEntity::Slot { a: v(0.0, 0.0), b: v(10.0, 0.0), radius: 2.0 });
         sk.entities.push(SketchEntity::Spline { points: vec![v(0.0, 0.0), v(5.0, 5.0), v(10.0, 0.0)], closed: false });
         sk.entities.push(SketchEntity::arc_3pt(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(2.0, 2.0)).unwrap());
+        sk.entities.push(SketchEntity::Text { pos: v(3.0, -4.0), text: "Привет \"AlphaCad\" №1".into(), font: 6, height: 7.5, angle: 15.0, align: 1, italic: true, spacing: 0.05 });
         let text = to_json_string(&sketch_json(&sk));
         let back = json_sketch(&parse_json(&text).unwrap()).unwrap();
         assert_eq!(back.name, sk.name);
         assert_eq!(back.plane, sk.plane);
         assert_eq!(back.entities.len(), sk.entities.len());
+        assert_eq!(back.entities.last(), sk.entities.last());
         for (a, b) in back.entities.iter().zip(&sk.entities) {
             let (pa, _) = a.polyline();
             let (pb, _) = b.polyline();

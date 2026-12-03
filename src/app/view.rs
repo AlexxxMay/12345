@@ -632,12 +632,13 @@ impl State {
 
     /// Начать эскиз на плоскости (или редактировать существующий).
     pub fn begin_sketch(&mut self, plane: SketchPlane, body_id: Option<u64>) {
+        let text_mode = std::mem::take(&mut self.text_sketch_pending) && body_id.is_none();
         let sketch = body_id
             .and_then(|id| self.scene.body(id))
             .and_then(|b| b.sketch.clone())
             .unwrap_or_else(|| {
                 let mut s = crate::sketch::Sketch::new(plane);
-                s.name = self.unique_name(t("Эскиз", "Sketch"));
+                s.name = if text_mode { self.unique_name(t("Надпись", "Text")) } else { self.unique_name(t("Эскиз", "Sketch")) };
                 s
             });
         let prev = self.cam;
@@ -652,9 +653,10 @@ impl State {
             hover_snapped_to_point: false,
             hover_model: None,
             prev_camera: prev,
+            text_sel: None,
         });
         self.tab = super::Tab::Sketch;
-        self.tool = Tool::Line;
+        self.tool = if text_mode { Tool::Text } else { Tool::Line };
         self.dialog = None;
         // Камера — нормально к плоскости.
         let (_, _, _, n) = plane.frame();
@@ -806,6 +808,25 @@ impl State {
                     err = Some(e);
                 }
             }
+            Tool::Text => {
+                // Щелчок по надписи — выбрать её для правки; щелчок мимо при
+                // выбранной надписи — снять выбор; иначе — поставить новую.
+                let hit = sess.sketch.nearest_entity(p, tol).filter(|&i| matches!(sess.sketch.entities[i], SketchEntity::Text { .. }));
+                if let Some(i) = hit {
+                    sess.text_sel = Some(i);
+                    if let Some(tp) = super::TextParams::from_entity(&sess.sketch.entities[i]) {
+                        self.text_params = tp;
+                        self.text_reload = true;
+                    }
+                } else if sess.text_sel.is_some() {
+                    sess.text_sel = None;
+                } else if self.text_params.text.trim().is_empty() {
+                    err = Some("введите текст на панели эскиза".into());
+                } else {
+                    sess.sketch.entities.push(self.text_params.entity(p));
+                    sess.text_sel = Some(sess.sketch.entities.len() - 1);
+                }
+            }
             _ => {}
         }
         if let Some(e) = err {
@@ -875,17 +896,55 @@ impl State {
             for (a, c) in sketch_segments(&sess.sketch) {
                 out.push(Line3 { a, b: c, color: col, width: 1.8, depth_test: false });
             }
+            // Выбранная надпись (инструмент «Текст»): синие контуры и рамка;
+            // надпись под курсором — тонкая рамка.
+            if self.tool == Tool::Text {
+                let w = |q: Vec2| plane.to_world(q);
+                let hov = sess.hover.and_then(|h| sess.sketch.nearest_entity(h, self.sketch_pick_tol())).filter(|&i| matches!(sess.sketch.entities[i], SketchEntity::Text { .. }));
+                for (i, e) in sess.sketch.entities.iter().enumerate() {
+                    if !matches!(e, SketchEntity::Text { .. }) {
+                        continue;
+                    }
+                    let sel = sess.text_sel == Some(i);
+                    if !sel && hov != Some(i) {
+                        continue;
+                    }
+                    let hc = 0xFF2F_7FD8;
+                    if sel {
+                        for (pts, _) in e.contours() {
+                            for k in 0..pts.len() {
+                                out.push(Line3 { a: w(pts[k]), b: w(pts[(k + 1) % pts.len()]), color: hc, width: 2.4, depth_test: false });
+                            }
+                        }
+                    }
+                    let (fr, _) = e.polyline();
+                    let fc = if sel { 0xC02F_7FD8 } else { 0x902F_7FD8 };
+                    for k in 0..fr.len() {
+                        out.push(Line3 { a: w(fr[k]), b: w(fr[(k + 1) % fr.len()]), color: fc, width: 1.0, depth_test: false });
+                    }
+                }
+            }
             // Предпросмотр текущей операции.
             if let Some(h) = sess.hover {
                 let pc = 0xFFF0_8A24;
                 let w = |q: Vec2| plane.to_world(q);
                 if let Some(e) = pending_entity(self.tool, sess.anchor, &sess.pts, h, &self.sketch_params) {
-                    let (pts, closed) = e.polyline();
-                    for i in 1..pts.len() {
-                        out.push(Line3 { a: w(pts[i - 1]), b: w(pts[i]), color: pc, width: 1.8, depth_test: false });
+                    for (pts, closed) in e.contours() {
+                        for i in 1..pts.len() {
+                            out.push(Line3 { a: w(pts[i - 1]), b: w(pts[i]), color: pc, width: 1.8, depth_test: false });
+                        }
+                        if closed && pts.len() > 2 {
+                            out.push(Line3 { a: w(pts[pts.len() - 1]), b: w(pts[0]), color: pc, width: 1.8, depth_test: false });
+                        }
                     }
-                    if closed && pts.len() > 2 {
-                        out.push(Line3 { a: w(pts[pts.len() - 1]), b: w(pts[0]), color: pc, width: 1.8, depth_test: false });
+                }
+                // Предпросмотр надписи у курсора (если ни одна не выбрана).
+                if self.tool == Tool::Text && sess.text_sel.is_none() && !self.text_params.text.trim().is_empty() {
+                    let e = self.text_params.entity(h);
+                    for (pts, _) in e.contours() {
+                        for i in 0..pts.len() {
+                            out.push(Line3 { a: w(pts[i]), b: w(pts[(i + 1) % pts.len()]), color: pc, width: 1.4, depth_test: false });
+                        }
                     }
                 }
                 // Вспомогательные линии: радиус, ось эллипса, опорные точки сплайна.
@@ -903,13 +962,14 @@ impl State {
                 // Подсветка элемента под курсором для смещения.
                 if self.tool == Tool::SketchOffset {
                     if let Some(i) = sess.sketch.nearest_entity(h, self.sketch_pick_tol()) {
-                        let (pts, closed) = sess.sketch.entities[i].polyline();
                         let hc = 0xFF2F_7FD8;
-                        for k in 1..pts.len() {
-                            out.push(Line3 { a: w(pts[k - 1]), b: w(pts[k]), color: hc, width: 2.6, depth_test: false });
-                        }
-                        if closed && pts.len() > 2 {
-                            out.push(Line3 { a: w(pts[pts.len() - 1]), b: w(pts[0]), color: hc, width: 2.6, depth_test: false });
+                        for (pts, closed) in sess.sketch.entities[i].contours() {
+                            for k in 1..pts.len() {
+                                out.push(Line3 { a: w(pts[k - 1]), b: w(pts[k]), color: hc, width: 2.6, depth_test: false });
+                            }
+                            if closed && pts.len() > 2 {
+                                out.push(Line3 { a: w(pts[pts.len() - 1]), b: w(pts[0]), color: hc, width: 2.6, depth_test: false });
+                            }
                         }
                     }
                 }
@@ -948,6 +1008,8 @@ impl State {
                     (Tool::Spline, _, _) if !sess.pts.is_empty() => format!("{}: {}", t("точек", "points"), sess.pts.len() + 1),
                     (Tool::SketchFillet, _, _) => format!("R {}", f(self.sketch_params.fillet_radius)),
                     (Tool::SketchOffset, _, _) => format!("{} {}", f(self.sketch_params.offset), t("мм", "mm")),
+                    (Tool::Text, _, _) if sess.text_sel.is_none() => format!("{}  H {} {}", crate::sketchtext::TEXT_FONTS[self.text_params.font.min(7)].family, f(self.text_params.height), t("мм", "mm")),
+                    (Tool::Text, _, _) => format!("{}, {}", f(h.x), f(h.y)),
                     (_, Some(a), _) => format!("{} {}", f(a.distance(h)), t("мм", "mm")),
                     _ => format!("{}, {}", f(h.x), f(h.y)),
                 };
@@ -1404,6 +1466,10 @@ impl State {
                 self.invalidate_view();
                 return;
             }
+            if sess.text_sel.take().is_some() {
+                self.invalidate_view();
+                return;
+            }
             if self.tool != Tool::Select {
                 self.tool = Tool::Select;
                 return;
@@ -1412,6 +1478,7 @@ impl State {
         }
         if self.dialog.is_some() {
             self.dialog = None;
+            self.text_sketch_pending = false;
             self.snap_hover = None;
             self.invalidate_view();
             return;
@@ -1492,6 +1559,7 @@ fn entity_valid(e: &SketchEntity) -> bool {
         SketchEntity::Ellipse { rx, ry, .. } => *rx > eps && *ry > 1e-3,
         SketchEntity::Slot { a, b, radius } => a.distance(*b) > eps && *radius > 1e-3,
         SketchEntity::Spline { points, .. } => points.len() >= 2,
+        SketchEntity::Text { text, height, .. } => !text.trim().is_empty() && *height > eps,
     }
 }
 
@@ -1505,6 +1573,8 @@ fn sketch_error_en(e: &str) -> String {
         "щёлкните по линии эскиза" => "Click a sketch curve",
         "расстояние должно быть ненулевым" => "Distance must be non-zero",
         "слишком большое смещение внутрь" => "The inward offset is too large",
+        "смещение текста не поддерживается" => "Text cannot be offset",
+        "введите текст на панели эскиза" => "Type the text in the sketch panel",
         other => other,
     }
     .to_string()
@@ -1514,8 +1584,7 @@ fn sketch_error_en(e: &str) -> String {
 pub fn sketch_segments(sk: &crate::sketch::Sketch) -> Vec<(Vec3, Vec3)> {
     let plane = sk.plane;
     let mut out = Vec::new();
-    for e in &sk.entities {
-        let (pts, closed) = e.polyline();
+    for (pts, closed) in sk.entities.iter().flat_map(|e| e.contours()) {
         let w: Vec<Vec3> = pts.iter().map(|p| plane.to_world(*p)).collect();
         for i in 1..w.len() {
             out.push((w[i - 1], w[i]));

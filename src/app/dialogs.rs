@@ -977,7 +977,7 @@ impl State {
                     (t("ПКМ / СКМ", "RMB / MMB"), t("Сдвиг вида", "Pan")),
                     (t("Shift+ЛКМ", "Shift+LMB"), t("Сдвиг вида", "Pan")),
                     (t("Колесо", "Wheel"), t("Масштаб к курсору", "Zoom to cursor")),
-                    (t("L R C A O S", "L R C A O S"), t("Инструменты эскиза", "Sketch tools")),
+                    ("L R C A O S T", t("Инструменты эскиза (T — текст)", "Sketch tools (T — text)")),
                     (t("Эскиз: Enter", "Sketch: Enter"), t("Завершить эскиз", "Finish sketch")),
                     ("Shift", t("Без привязки", "Disable snapping")),
                     ("Esc", t("Отмена / снять выбор", "Cancel / deselect")),

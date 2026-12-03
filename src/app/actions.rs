@@ -78,8 +78,14 @@ pub enum Action {
     Duplicate,
     Delete,
     NewSketch,
+    /// «Эскиз текста»: выбор плоскости, затем сразу инструмент «Текст».
+    NewTextSketch,
+    /// Удалить выбранную надпись эскиза.
+    SketchDeleteText,
     EditSketch,
     Extrude,
+    /// «Вырезать углубление»: выдавливание эскиза с вычитанием из тела под ним.
+    ExtrudeCut,
     SketchUndo,
     /// Завершить многошаговую операцию эскиза (сплайн).
     SketchCommit,
@@ -274,6 +280,9 @@ impl State {
                 }
                 if let Some(sess) = &mut self.sketch {
                     sess.reset_op();
+                    if tool != Tool::Text {
+                        sess.text_sel = None;
+                    }
                 }
                 self.tool = tool;
                 self.measure = Default::default();
@@ -321,16 +330,50 @@ impl State {
                     self.invalidate_view();
                 }
             }
-            Action::NewSketch => {
+            Action::NewSketch | Action::NewTextSketch => {
                 if self.sketch.is_none() {
                     self.tab = Tab::Sketch;
+                    self.text_sketch_pending = a == Action::NewTextSketch;
                     self.dialog = Some(Dialog::SketchPlane { offset: 0.0 });
+                } else if a == Action::NewTextSketch {
+                    // Уже в эскизе — просто включаем инструмент «Текст».
+                    self.run_action(Action::SetTool(Tool::Text));
+                }
+            }
+            Action::SketchDeleteText => {
+                if let Some(sess) = &mut self.sketch {
+                    if let Some(i) = sess.text_sel.take() {
+                        if i < sess.sketch.entities.len() {
+                            sess.sketch.entities.remove(i);
+                        }
+                    }
+                    self.invalidate_view();
                 }
             }
             Action::EditSketch => {
+                self.text_sketch_pending = false;
                 let Some(id) = self.selected_id() else { return };
                 let Some(plane) = self.scene.body(id).and_then(|b| b.sketch.as_ref()).map(|s| s.plane) else { return };
                 self.begin_sketch(plane, Some(id));
+            }
+            Action::ExtrudeCut => {
+                if self.sketch.is_some() {
+                    self.finish_sketch();
+                }
+                let sel_sketch = self.selected_id().filter(|id| self.scene.body(*id).map(|b| b.sketch.is_some()).unwrap_or(false));
+                let sketch = sel_sketch.or_else(|| self.scene.bodies.iter().rev().find(|b| b.sketch.is_some()).map(|b| b.id));
+                let Some(sketch) = sketch else {
+                    self.toast(t("Сначала создайте эскиз с замкнутым контуром", "Create a sketch with a closed profile first"), true);
+                    return;
+                };
+                let Some((target, dir)) = self.body_under_sketch(sketch) else {
+                    self.toast(t("Нет тела, в котором можно вырезать углубление", "There is no body to cut into"), true);
+                    return;
+                };
+                let depth = self.text_depth(sketch).unwrap_or(2.0);
+                self.tab = Tab::Solid;
+                self.dialog = Some(Dialog::Extrude { sketch, distance: depth * dir, symmetric: false, op: 2, target });
+                self.invalidate_view();
             }
             Action::Extrude => {
                 if self.sketch.is_some() {
@@ -343,7 +386,13 @@ impl State {
                     return;
                 };
                 self.tab = Tab::Solid;
-                self.dialog = Some(Dialog::Extrude { sketch, distance: 10.0, symmetric: false, op: 0, target: 0 });
+                // Надпись на грани тела — по умолчанию рельеф, соединённый с телом.
+                let (distance, op, target) = match (self.text_depth(sketch), self.body_under_sketch(sketch)) {
+                    (Some(d), Some((body, dir))) => (-dir * d, 1, body),
+                    (Some(d), None) => (d, 0, 0),
+                    _ => (10.0, 0, 0),
+                };
+                self.dialog = Some(Dialog::Extrude { sketch, distance, symmetric: false, op, target });
                 self.invalidate_view();
             }
             Action::Revolve | Action::Sweep | Action::Loft => {
@@ -417,6 +466,9 @@ impl State {
                         sess.reset_op();
                     } else {
                         sess.sketch.entities.pop();
+                        if sess.text_sel.is_some_and(|i| i >= sess.sketch.entities.len()) {
+                            sess.text_sel = None;
+                        }
                     }
                     self.invalidate_view();
                 }
@@ -773,6 +825,7 @@ impl State {
         self.tool = Tool::Select;
         self.tab = Tab::Solid;
         let empty = sess.sketch.entities.is_empty();
+        let has_text = sess.sketch.entities.iter().any(|e| matches!(e, crate::sketch::SketchEntity::Text { .. }));
         match sess.body_id.and_then(|id| self.scene.body(id).cloned()) {
             Some(mut b) => {
                 b.sketch = Some(sess.sketch);
@@ -788,7 +841,11 @@ impl State {
         }
         self.animate_camera(sess.prev_camera);
         if !empty {
-            self.toast(t("Эскиз готов — «Выдавить» (E), «Вращение», «Сдвиг» или «Лофт»", "Sketch finished — Extrude (E), Revolve, Sweep or Loft"), false);
+            if has_text {
+                self.toast(t("Надпись готова — «Выдавить» (рельеф) или «Вырезать углубление»", "Text ready — Extrude (raised) or Cut pocket"), false);
+            } else {
+                self.toast(t("Эскиз готов — «Выдавить» (E), «Вращение», «Сдвиг» или «Лофт»", "Sketch finished — Extrude (E), Revolve, Sweep or Loft"), false);
+            }
         }
         self.invalidate_view();
     }
@@ -821,6 +878,51 @@ impl State {
         self.scene.add_body(b);
         self.tool = Tool::Select;
         self.invalidate_view();
+    }
+
+    /// Глубина по умолчанию для эскиза с надписью — 1/5 высоты самой
+    /// крупной надписи; `None`, если надписей нет.
+    pub fn text_depth(&self, sketch: u64) -> Option<f32> {
+        let sk = self.scene.body(sketch)?.sketch.as_ref()?;
+        let h = sk.entities.iter().filter_map(|e| if let crate::sketch::SketchEntity::Text { height, .. } = e { Some(*height) } else { None }).fold(0.0f32, f32::max);
+        (h > 0.0).then(|| (h * 0.2).clamp(0.2, 10.0))
+    }
+
+    /// Тело, на котором лежит эскиз, и направление внутрь него (+1 / −1
+    /// вдоль нормали плоскости). Сначала проверяется выбранное тело.
+    pub fn body_under_sketch(&self, sketch: u64) -> Option<(u64, f32)> {
+        let sb = self.scene.body(sketch)?;
+        let sk = sb.sketch.as_ref()?;
+        let pts: Vec<Vec3> = sk.profiles().iter().flatten().map(|p| sb.transform.transform_point(sk.plane.to_world(*p))).collect();
+        if pts.is_empty() {
+            return None;
+        }
+        let c = pts.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / pts.len() as f32);
+        let (_, _, _, n) = sk.plane.frame();
+        let n = sb.transform.transform_vector(n).normalize();
+        let mut best: Option<(u64, f32, usize)> = None;
+        let sel = self.scene.selected;
+        for b in &self.scene.bodies {
+            if b.sketch.is_some() || b.mesh.is_empty() || !b.visible {
+                continue;
+            }
+            let bb = b.world_aabb();
+            let size = (bb.max - bb.min).len().max(1e-3);
+            let eps = size * 1e-3;
+            let grown = crate::math::Aabb::new(bb.min - Vec3::new(eps, eps, eps), bb.max + Vec3::new(eps, eps, eps));
+            let hits = pts.iter().filter(|p| grown.contains(**p)).count();
+            if hits == 0 {
+                continue;
+            }
+            let step = size * 0.01;
+            let (inn, out) = (grown.contains(c - n * step), grown.contains(c + n * step));
+            let dir = if out && !inn { 1.0 } else { -1.0 };
+            let score = hits + if sel == Some(b.id) { pts.len() } else { 0 };
+            if best.map_or(true, |(_, _, sc)| score > sc) {
+                best = Some((b.id, dir, score));
+            }
+        }
+        best.map(|(id, d, _)| (id, d))
     }
 
     /// Выдавливание эскиза. `op`: 0 — новое тело, 1 — соединить, 2 — вырезать, 3 — пересечь.
